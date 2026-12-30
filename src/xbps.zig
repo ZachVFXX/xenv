@@ -1,113 +1,121 @@
 const std = @import("std");
-const Self = @This();
-const Io = std.Io;
-const Args = []const []const u8;
-
+const Config = @import("config.zig");
+const Xbps = @This();
+const PackageSet = Config.PackageSet;
 const repo = "https://repo-default.voidlinux.org/current/musl";
-const base_pkg = &.{ "base-container", "bash", "ca-certificates" };
+const base_packages = [_][]const u8{ "base-container", "bash", "ca-certificates" };
 
-io: Io,
-alloc: std.mem.Allocator,
-env_map: *const std.process.Environ.Map,
+init: std.process.Init,
+root: []const u8,
 
-pub fn validatePackage(pkg: []const u8) !void {
-    if (pkg.len == 0 or pkg[0] == '-') return error.InvalidPackage;
+/// Check requested packages against the host repository indexes.
+pub fn checkRepoPkgs(init: std.process.Init, packages: []const []const u8) !void {
+    const host = Xbps{ .init = init, .root = "/" };
+    try init.environ_map.put("XBPS_ARCH", "x86_64-musl");
 
-    for (pkg) |c| {
-        if (!std.ascii.isAlphanumeric(c) and
-            std.mem.indexOfScalar(u8, "._+-", c) == null)
-            return error.InvalidPackage;
+    for (packages) |pkg| {
+        const result = try host.query(&.{ "-R", "--repository", repo, "-p", "pkgver", pkg });
+        if (result.term.success()) continue;
+
+        // A missing package gives exit status 2 with no diagnostic.
+        if (result.term == .exited and result.term.exited == 2 and result.stderr.len == 0) {
+            std.log.err("Package '{s}' not found in XBPS repositories", .{pkg});
+        } else {
+            std.log.err("Could not query XBPS for '{s}': {s}", .{ pkg, result.stderr });
+        }
+        return error.XbpsFailed;
     }
 }
 
-fn exec(self: Self, argv: Args) !void {
-    var child = try std.process.spawn(self.io, .{
-        .environ_map = self.env_map,
-        .argv = argv,
-        .stdin = .inherit,
-        .stdout = .inherit,
-        .stderr = .inherit,
-    });
+/// Reconcile installed packages with the base and project package sets.
+pub fn syncPkgs(init: std.process.Init, root: []const u8, packages: []const []const u8, update: bool) !void {
+    const xbps = Xbps{ .init = init, .root = root };
+    const a = init.arena.allocator();
+    try init.environ_map.put("XBPS_ARCH", "x86_64-musl");
 
-    const term = try child.wait(self.io);
+    var wanted: PackageSet = .empty;
+    try Config.insertPkgs(&wanted, a, &base_packages);
+    try Config.insertPkgs(&wanted, a, packages);
 
-    switch (term) {
-        .exited => |code| switch (code) {
-            0 => {},
-            75 => return error.EnvironmentBusy,
-            else => return error.CommandFailed,
-        },
-        else => return error.CommandFailed,
-    }
+    try xbps.installMissing(wanted.keys());
+    try xbps.setInstallMode("manual", wanted.keys());
+    try xbps.markUnwantedAuto(wanted);
+    try xbps.removeOrphans();
+    if (update) try xbps.runInstaller("-Su", &.{});
 }
 
-fn query(self: Self, root: []const u8, flag: []const u8) ![]const u8 {
-    const result = try std.process.run(self.alloc, self.io, .{
-        .environ_map = self.env_map,
-        .argv = &.{ "/usr/bin/xbps-query", "-r", root, flag },
+/// Install missing packages in a single transaction.
+fn installMissing(self: Xbps, packages: []const []const u8) !void {
+    const a = self.init.arena.allocator();
+    var missing: std.ArrayList([]const u8) = .empty;
+
+    for (packages) |pkg| {
+        const result = try self.query(&.{ "-p", "pkgver", pkg });
+        if (!result.term.success()) try missing.append(a, pkg);
+    }
+
+    if (missing.items.len > 0) try self.runInstaller("-S", missing.items);
+}
+
+/// Mark unrequested packages automatic so XBPS can retain dependencies.
+fn markUnwantedAuto(self: Xbps, wanted: PackageSet) !void {
+    var obsolete: PackageSet = .empty;
+    var lines = std.mem.tokenizeScalar(u8, try self.listPkgs("-m"), '\n');
+
+    while (lines.next()) |entry| {
+        // Only the final hyphen separates a package name from its version.
+        const i = std.mem.findScalarLast(u8, entry, '-') orelse return error.InvalidPackage;
+        const pkg = entry[0..i];
+        if (!wanted.contains(pkg)) try Config.insertPkgs(&obsolete, self.init.arena.allocator(), &.{pkg});
+    }
+
+    if (obsolete.count() > 0) try self.setInstallMode("auto", obsolete.keys());
+}
+
+/// Remove orphaned dependencies and verify none remain.
+fn removeOrphans(self: Xbps) !void {
+    if ((try self.listPkgs("-O")).len == 0) return;
+    try self.executeCmd(&.{ "/usr/bin/xbps-remove", "-r", self.root, "-yo" }, &.{});
+    if ((try self.listPkgs("-O")).len > 0) return error.RemovalIncomplete;
+}
+
+/// Run xbps-install with the shared cache and automatic confirmation.
+fn runInstaller(self: Xbps, flags: []const u8, packages: []const []const u8) !void {
+    try self.executeCmd(&.{ "/usr/bin/xbps-install", "-r", self.root, "-c", "/var/cache/xbps", "-R", repo, "-y", flags }, packages);
+}
+
+/// Mark packages as manually or automatically installed.
+fn setInstallMode(self: Xbps, mode: []const u8, packages: []const []const u8) !void {
+    try self.executeCmd(&.{ "/usr/bin/xbps-pkgdb", "-r", self.root, "-m", mode }, packages);
+}
+
+/// Run an XBPS command with inherited output and check its exit status.
+fn executeCmd(self: Xbps, prefix: []const []const u8, packages: []const []const u8) !void {
+    const a = self.init.arena.allocator();
+    var child = try std.process.spawn(self.init.io, .{
+        .argv = try std.mem.concat(a, []const u8, &.{ prefix, packages }),
+        .environ_map = self.init.environ_map,
+        .stdin = .ignore,
     });
+    if (!(try child.wait(self.init.io)).success()) return error.XbpsFailed;
+}
+
+/// Return the package list selected by an XBPS query flag.
+fn listPkgs(self: Xbps, flag: []const u8) ![]const u8 {
+    const result = try self.query(&.{flag});
     if (!result.term.success()) {
-        std.log.err("{s}", .{result.stderr});
-        return error.QueryFailed;
+        try std.Io.File.stderr().writeStreamingAll(self.init.io, result.stderr);
+        return error.XbpsFailed;
     }
     return result.stdout;
 }
 
-fn batch(self: Self, prefix: Args, pkgs: Args) !void {
-    var argv: std.ArrayList([]const u8) = .empty;
-    try argv.appendSlice(self.alloc, prefix);
-    try argv.appendSlice(self.alloc, pkgs);
-    try self.exec(argv.items);
-}
-
-fn contains(items: Args, value: []const u8) bool {
-    for (items) |item| {
-        if (std.mem.eql(u8, item, value)) return true;
-    }
-    return false;
-}
-
-pub fn reconcile(self: Self, root: []const u8, packages: Args, update: bool) !void {
-    const a = self.alloc;
-    var wanted: std.ArrayList([]const u8) = .empty;
-    try wanted.appendSlice(a, base_pkg);
-    for (packages) |pkg| {
-        if (!contains(wanted.items, pkg)) try wanted.append(a, pkg);
-    }
-
-    var missing: std.ArrayList([]const u8) = .empty;
-    for (wanted.items) |pkg| {
-        const result = try std.process.run(a, self.io, .{
-            .environ_map = self.env_map,
-            .argv = &.{ "/usr/bin/xbps-query", "-r", root, "-p", "pkgver", pkg },
-        });
-        if (!result.term.success()) try missing.append(a, pkg);
-    }
-
-    const install = [_][]const u8{
-        "/usr/bin/xbps-install", "-r",              root,
-        "-c",                    "/var/cache/xbps", "-R",
-        repo,
-    };
-    if (missing.items.len != 0)
-        try self.batch(&(install ++ .{"-S"}), missing.items);
-
-    try self.batch(&.{ "/usr/bin/xbps-pkgdb", "-r", root, "-m", "manual" }, wanted.items);
-
-    var obsolete: std.ArrayList([]const u8) = .empty;
-    var lines = std.mem.tokenizeScalar(u8, try self.query(root, "-m"), '\n');
-    while (lines.next()) |entry| {
-        const i = std.mem.lastIndexOfScalar(u8, entry, '-') orelse return error.InvalidPackage;
-        const pkg = entry[0..i];
-        try validatePackage(pkg);
-        if (!contains(wanted.items, pkg)) try obsolete.append(a, pkg);
-    }
-    if (obsolete.items.len != 0)
-        try self.batch(&.{ "/usr/bin/xbps-pkgdb", "-r", root, "-m", "auto" }, obsolete.items);
-
-    if ((try self.query(root, "-O")).len != 0) {
-        try self.exec(&.{ "/usr/bin/xbps-remove", "-r", root, "-o" });
-        if ((try self.query(root, "-O")).len != 0) return error.RemovalIncomplete;
-    }
-    if (update) try self.exec(&(install ++ .{"-Su"}));
+/// Capture xbps-query output and exit status for this root.
+fn query(self: Xbps, args: []const []const u8) !std.process.RunResult {
+    const a = self.init.arena.allocator();
+    const prefix = [_][]const u8{ "/usr/bin/xbps-query", "-r", self.root };
+    return std.process.run(a, self.init.io, .{
+        .argv = try std.mem.concat(a, []const u8, &.{ &prefix, args }),
+        .environ_map = self.init.environ_map,
+    });
 }

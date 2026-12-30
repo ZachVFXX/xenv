@@ -1,197 +1,109 @@
 const std = @import("std");
+const Files = @import("filesystem.zig");
 const Config = @import("config.zig");
+const sandbox = @import("sandbox.zig");
+const xbps = @import("xbps.zig");
 
-const Self = @This();
-const Io = std.Io;
-const Dir = Io.Dir;
-const Args = []const []const u8;
+const Mode = enum {
+    normal,
+    force,
+    update,
+};
 
-const Fs = @import("filesystem.zig");
-const Xbps = @import("xbps.zig");
-const bwrap = @import("bubblewrap.zig");
-const Mode = enum { normal, force, update };
-const validatePackage = Xbps.validatePackage;
-
-io: Io,
-alloc: std.mem.Allocator,
-home: []const u8,
-uid: u32,
-env_map: *const std.process.Environ.Map,
-
-fn fs(self: Self) Fs {
-    return .{ .io = self.io, .alloc = self.alloc, .uid = self.uid };
-}
-
-fn xbps(self: Self) Xbps {
-    return .{ .io = self.io, .alloc = self.alloc, .env_map = self.env_map };
-}
-
-fn lessThan(_: void, a: []const u8, b: []const u8) bool {
-    return std.mem.lessThan(u8, a, b);
-}
-
-pub fn init(self: Self, _: Args) !void {
-    Config.create(self.io) catch |err| switch (err) {
-        error.PathAlreadyExists => return error.ConfigAlreadyExists,
-        else => return err,
-    };
-
-    std.log.info("Created {s}", .{Config.filename});
-}
-
-fn load(self: Self) !Config {
-    return Config.load(self.io, self.alloc) catch |err| switch (err) {
-        error.FileNotFound => return error.ConfigNotFound,
-        else => return err,
-    };
-}
-
-pub fn add(self: Self, args: Args) !void {
-    if (args.len == 0)
-        return error.MissingPackages;
-
-    for (args) |pkg|
-        try validatePackage(pkg);
-
-    var config = try self.load();
-
-    try config.add(self.alloc, args);
-    try config.save(self.io);
-}
-
-pub fn remove(self: Self, args: Args) !void {
-    if (args.len == 0)
-        return error.MissingPackages;
-
-    var config = try self.load();
-
-    try config.remove(self.alloc, args);
-    try config.save(self.io);
-}
-
-fn ensure(self: Self, config: Config, mode: Mode) ![]const u8 {
-    const files = self.fs();
-    const base = try files.project();
-    const root = try files.fmt("{s}/root", .{base});
-    const path = try files.cwd();
-    const name = config.name orelse std.fs.path.basename(path);
-    if (name.len == 0 or std.mem.indexOfAny(u8, name, "\x00\n\r") != null)
-        return error.InvalidArguments;
-
-    const sorted = try self.alloc.dupe([]const u8, config.packages);
-    std.mem.sort([]const u8, sorted, {}, lessThan);
-    var n: usize = 0;
-    for (sorted) |pkg| {
-        try validatePackage(pkg);
-        if (n > 0 and std.mem.eql(u8, sorted[n - 1], pkg)) continue;
-        sorted[n] = pkg;
-        n += 1;
-    }
-    const packages = sorted[0..n];
-    const manifest = try std.mem.join(self.alloc, "\n", packages);
-    const lock = try files.lockProject(base);
-    defer lock.close(self.io);
-    if (try files.readMeta(base, "path")) |old| {
-        if (!std.mem.eql(u8, old, path)) return error.ProjectMismatch;
-    } else {
-        if (std.os.linux.geteuid() != 0) return error.SyncRequired;
-        try files.writeMeta(base, "path", path);
-    }
-
-    const previous = try files.readMeta(base, "name") orelse "";
-    if (std.os.linux.geteuid() == 0 and !std.mem.eql(u8, previous, name)) try files.writeMeta(base, "name", name);
-    if (mode == .normal and try files.exists(root)) {
-        if (try files.readMeta(base, "manifest")) |saved| {
-            if (std.mem.eql(u8, saved, manifest)) return root;
-        }
-    }
-
-    if (std.os.linux.geteuid() != 0) return error.SyncRequired;
-    try files.invalidate(base);
-    try files.copyKeys(root);
-    try self.xbps().reconcile(root, packages, mode == .update);
-    try files.prepareRoot(root);
-    try files.writeMeta(base, "manifest", manifest);
-    return root;
-}
-
-pub fn sync(self: Self, args: Args) !void {
-    const force = args.len == 1 and
-        std.mem.eql(u8, args[0], "--force");
-
-    if (args.len > 0 and !force)
-        return error.InvalidArguments;
-
-    const config = try self.load();
-
-    _ = try self.ensure(
-        config,
-        if (force) .force else .normal,
-    );
-
+/// Sync the project environment and report completion.
+pub fn sync(init: std.process.Init, files: Files, mode: Mode) !void {
+    _ = try ensureSynced(init, files, mode);
     std.log.info("Environment synchronized", .{});
 }
 
-pub fn update(self: Self, _: Args) !void {
-    const config = try self.load();
-
-    _ = try self.ensure(config, .update);
-
-    std.log.info("Environment updated", .{});
-}
-
-pub fn shell(self: Self, _: Args) !void {
-    return self.run(&.{"/bin/bash"});
-}
-
-pub fn run(self: Self, args: Args) !void {
+/// Run a command once the environment matches the config.
+pub fn run(init: std.process.Init, files: Files, args: []const []const u8) !void {
     if (args.len == 0) return error.MissingCommand;
-    const config = try self.load();
-    const root = try self.ensure(config, .normal);
-    const directory = try self.fs().cwd();
-    const name = config.name orelse std.fs.path.basename(directory);
-    return bwrap.run(self.io, self.alloc, self.home, directory, root, name, args);
+    const name = try ensureSynced(init, files, .normal);
+    return sandbox.run(init, files, name, args);
 }
 
-pub fn list(self: Self, _: Args) !void {
-    const files = self.fs();
-    const base = try files.store();
-    var dir = Dir.openDirAbsolute(self.io, base, .{ .iterate = true }) catch |err| switch (err) {
+/// Return the environment name, syncing as root when needed.
+fn ensureSynced(init: std.process.Init, files: Files, mode: Mode) ![]const u8 {
+    const arena = init.arena.allocator();
+    const config = try Config.load(init.io, arena);
+    const name = config.name orelse std.Io.Dir.path.basename(files.project);
+    try Config.validateName(name);
+
+    // Reordering packages in xenv.zon should not trigger a sync.
+    const packages = try config.sortedPkgs(arena);
+    const manifest = try std.mem.join(arena, "\n", packages);
+
+    const guard = try files.lock();
+    defer guard.close(init.io);
+
+    const root = std.os.linux.geteuid() == 0;
+    // Verify the full path in case two projects share a directory hash.
+    if (try files.read("path")) |path| {
+        if (!std.mem.eql(u8, path, files.project)) return error.ProjectMismatch;
+    } else {
+        if (!root) return error.SyncRequired;
+        try files.write("path", files.project);
+    }
+    if (root and !std.mem.eql(u8, try files.read("name") orelse "", name)) try files.write("name", name);
+
+    if (mode == .normal and try Files.exists(init.io, files.root)) {
+        if (try files.read("manifest")) |saved| {
+            if (std.mem.eql(u8, saved, manifest)) return name;
+        }
+    }
+    if (!root) return error.SyncRequired;
+
+    // Leave the manifest absent if any step fails.
+    try files.clearManifest();
+    try files.prepInstall();
+    try xbps.syncPkgs(init, files.root, packages, mode == .update);
+    try files.prepMounts();
+    try files.write("manifest", manifest);
+    return name;
+}
+
+/// Print stored environments, package hashes and sync status.
+pub fn list(init: std.process.Init) !void {
+    const io = init.io;
+    const a = init.arena.allocator();
+    const store = try Files.storePath(init);
+    var dir = std.Io.Dir.openDirAbsolute(io, store, .{ .iterate = true }) catch |err| switch (err) {
         error.FileNotFound => return,
         else => return err,
     };
-    defer dir.close(self.io);
+    defer dir.close(io);
 
     var buf: [4096]u8 = undefined;
-    var stdout = Io.File.stdout().writer(self.io, &buf);
+    var stdout = std.Io.File.stdout().writer(io, &buf);
     const out = &stdout.interface;
     try out.print("{s:<20} {s:<16} {s}\n", .{ "NAME", "PACKAGE HASH", "PACKAGES" });
 
-    var iter = dir.iterate();
-    while (try iter.next(self.io)) |entry| {
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
         if (entry.kind != .directory) continue;
-        const prefix = try files.fmt("{s}/{s}", .{ base, entry.name });
-        if (!try files.exists(try files.fmt("{s}/root", .{prefix}))) continue;
-
-        const path = try files.readMeta(prefix, "path") orelse entry.name;
-        const name = try files.readMeta(prefix, "name") orelse std.fs.path.basename(path);
-        const manifest = try files.readMeta(prefix, "manifest") orelse {
-            try out.print("{s:<20} {s:<16} pending sync\n", .{ name, "-" });
-            continue;
+        var d = try dir.openDir(io, entry.name, .{});
+        defer d.close(io);
+        d.access(io, "root", .{}) catch |err| switch (err) {
+            error.FileNotFound => continue,
+            else => return err,
         };
+
+        const name = d.readFileAlloc(io, "name", a, .limited(1024 * 1024)) catch |err| switch (err) {
+            error.FileNotFound => entry.name,
+            else => return err,
+        };
+        const manifest = d.readFileAlloc(io, "manifest", a, .limited(1024 * 1024)) catch |err| switch (err) {
+            error.FileNotFound => {
+                try out.print("{s:<20} {s:<16} pending sync\n", .{ name, "-" });
+                continue;
+            },
+            else => return err,
+        };
+
         const hash = std.hash.Wyhash.hash(0, manifest);
-        try out.print("{s:<20} {x:0>16} ", .{ name, hash });
-        for (manifest) |c| try out.writeByte(if (c == '\n') ' ' else c);
-        if (manifest.len == 0) try out.writeAll("-");
-        try out.writeByte('\n');
+        std.mem.replaceScalar(u8, manifest, '\n', ' ');
+        try out.print("{s:<20} {x:0>16} {s}\n", .{ name, hash, if (manifest.len == 0) "-" else manifest });
     }
     try out.flush();
-}
-
-pub fn clean(self: Self, args: Args) !void {
-    if (args.len != 1 or !std.mem.eql(u8, args[0], "--yes"))
-        return error.ConfirmationRequired;
-    if (std.os.linux.geteuid() != 0) return error.UseSudo;
-    try self.fs().clean();
-    std.log.info("Environment removed", .{});
 }
