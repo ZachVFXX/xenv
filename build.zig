@@ -26,10 +26,15 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(exe);
 
     // Keep compilation unprivileged and elevate only the final copy
-    const install = b.addSystemCommand(&.{ "/usr/bin/sudo", "--", "/usr/bin/install", "-Dm755" });
-    install.addArtifactArg(exe);
-    install.addArg("/usr/local/bin/xenv");
-    b.step("system-install", "Install xenv to /usr/local/bin/xenv with sudo").dependOn(&install.step);
+    const system = b.step("system-install", "Install xenv to /usr/local/bin/xenv with sudo");
+    if (b.graph.environ_map.get("XENV_MODE") != null) {
+        system.dependOn(&b.addFail("Exit xenv before running system-install. To build here, run 'zig build --release=safe', then exit and run 'sudo install -Dm755 zig-out/bin/xenv /usr/local/bin/xenv' on the host.").step);
+    } else {
+        const install = b.addSystemCommand(&.{ "/usr/bin/sudo", "--", "/usr/bin/install", "-Dm755" });
+        install.addArtifactArg(exe);
+        install.addArg("/usr/local/bin/xenv");
+        system.dependOn(&install.step);
+    }
 
     const run_step = b.step("run", "Run the app");
     const run_cmd = b.addRunArtifact(exe);
