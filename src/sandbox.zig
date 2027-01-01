@@ -24,31 +24,31 @@ pub fn run(init: std.process.Init, files: Files, name: []const u8, args: []const
     else
         &.{ "--overlay-src", files.root, "--tmp-overlay", "/" };
 
-    // zig fmt: off
     const prefix = [_][]const u8{
-        bwrap, "--die-with-parent", "--unshare-all",
+        bwrap,        "--die-with-parent", "--unshare-all",
         "--hostname", "xenv",
     };
     const mounts = [_][]const u8{
-        "--dev", "/dev",
-        "--proc", "/proc",
-        "--tmpfs", "/run",
-        "--tmpfs", "/tmp",
-        "--tmpfs", "/home",
+        "--dev",            "/dev",
+        "--proc",           "/proc",
+        "--tmpfs",          "/run",
+        "--tmpfs",          "/tmp",
+        "--tmpfs",          "/home",
 
         // Downloads need network access and DNS.
-        "--share-net",
-        "--ro-bind", "/etc/resolv.conf", "/etc/resolv.conf",
-        "--ro-bind", passwd, "/etc/passwd",
-        "--ro-bind", group, "/etc/group",
+        "--share-net",      "--ro-bind",
+        "/etc/resolv.conf", "/etc/resolv.conf",
+        "--ro-bind",        passwd,
+        "/etc/passwd",      "--ro-bind",
+        group,              "/etc/group",
 
-        "--bind", files.home, home,
-        "--bind", files.project, project,
-        "--remount-ro", "/",
-        "--chdir", project,
+        "--bind",           files.home,
+        home,               "--bind",
+        files.project,      project,
+        "--remount-ro",     "/",
+        "--chdir",          project,
         "--",
     };
-    // zig fmt: on
 
     return std.process.replace(init.io, .{
         .argv = try std.mem.concat(a, []const u8, &.{ &prefix, root_args, &mounts, args }),
