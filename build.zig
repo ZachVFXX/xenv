@@ -24,6 +24,13 @@ pub fn build(b: *std.Build) void {
 
     exe.root_module.addOptions("build_options", options);
     b.installArtifact(exe);
+
+    // Keep compilation unprivileged and elevate only the final copy
+    const install = b.addSystemCommand(&.{ "/usr/bin/sudo", "--", "/usr/bin/install", "-Dm755" });
+    install.addArtifactArg(exe);
+    install.addArg("/usr/local/bin/xenv");
+    b.step("install-system", "Install xenv to /usr/local/bin/xenv with sudo").dependOn(&install.step);
+
     const run_step = b.step("run", "Run the app");
     const run_cmd = b.addRunArtifact(exe);
     run_step.dependOn(&run_cmd.step);
