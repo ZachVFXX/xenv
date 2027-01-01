@@ -4,8 +4,14 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
     const options = b.addOptions();
+
     options.addOption([]const u8, "version", @import("build.zig.zon").version);
-    options.addOption([]const u8, "built_at", buildTime(b));
+
+    const epoch: u64 = if (b.graph.environ_map.get("SOURCE_DATE_EPOCH")) |value|
+        std.fmt.parseInt(u64, value, 10) catch @panic("Invalid SOURCE_DATE_EPOCH")
+    else
+        @intCast(std.Io.Clock.real.now(b.graph.io).toSeconds());
+    options.addOption(u64, "built_at", epoch);
 
     const exe = b.addExecutable(.{
         .name = "xenv",
@@ -25,23 +31,4 @@ pub fn build(b: *std.Build) void {
     run_cmd.step.dependOn(b.getInstallStep());
 
     run_cmd.addPassthruArgs();
-}
-
-/// Format the build time in UTC, allowing reproducible builds to pin it.
-fn buildTime(b: *std.Build) []const u8 {
-    const epoch: std.time.epoch.EpochSeconds = .{
-        .secs = if (b.graph.environ_map.get("SOURCE_DATE_EPOCH")) |value|
-            std.fmt.parseInt(u64, value, 10) catch @panic("Invalid SOURCE_DATE_EPOCH")
-        else
-            @intCast(std.Io.Clock.real.now(b.graph.io).toSeconds()),
-    };
-    if (epoch.secs > 253402300799) @panic("SOURCE_DATE_EPOCH exceeds year 9999");
-
-    const year = epoch.getEpochDay().calculateYearDay();
-    const date = year.calculateMonthDay();
-    const time = epoch.getDaySeconds();
-    return b.fmt("{d}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}:{d:0>2} UTC", .{
-        year.year, @backingInt(date.month), date.day_index + 1,
-        time.getHoursIntoDay(), time.getMinutesIntoHour(), time.getSecondsIntoMinute(),
-    });
 }

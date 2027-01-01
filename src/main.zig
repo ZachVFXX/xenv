@@ -14,8 +14,7 @@ pub fn main(init: std.process.Init) void {
 
     if (argv.len < 2 or std.mem.eql(u8, argv[1], "-h") or std.mem.eql(u8, argv[1], "--help")) return printHelp();
     if (std.mem.eql(u8, argv[1], "--version")) {
-        const version = std.fmt.comptimePrint("xenv {s} (built {s})\n", .{ build.version, build.built_at });
-        return std.Io.File.stdout().writeStreamingAll(init.io, version) catch std.process.exit(1);
+        return printVersion(init) catch std.process.exit(1);
     }
 
     const cmd = std.meta.stringToEnum(Command, argv[1]) orelse {
@@ -28,6 +27,22 @@ pub fn main(init: std.process.Init) void {
         reportError(cmd, if (elevate) runSudo(init, argv[1..]) else err);
         std.process.exit(1);
     };
+}
+
+fn printVersion(init: std.process.Init) !void {
+    const a = init.arena.allocator();
+    const timestamp = std.fmt.comptimePrint("@{d}", .{build.built_at});
+    const result = std.process.run(a, init.io, .{
+        .argv = &.{ "/usr/bin/date", "-d", timestamp, "+%Y-%m-%d %H:%M:%S %Z %z" },
+        .environ_map = init.environ_map,
+    }) catch null;
+
+    const time = if (result != null and result.?.term.success())
+        std.mem.trimEnd(u8, result.?.stdout, "\n")
+    else
+        std.fmt.comptimePrint("Unix timestamp {d}", .{build.built_at});
+    const version = try a.print("xenv {s} (built {s})\n", .{ build.version, time });
+    try std.Io.File.stdout().writeStreamingAll(init.io, version);
 }
 
 /// Retry only explicit maintenance commands after validation releases the lock.
@@ -54,7 +69,6 @@ fn runSudo(init: std.process.Init, args: []const []const u8) anyerror {
     return if (err == error.FileNotFound) error.SudoMissing else err;
 }
 
-/// Explain failures that the command has not already reported.
 fn reportError(cmd: Command, err: anyerror) void {
     const message: []const u8 = switch (err) {
         error.ParseZon, error.XbpsFailed => return,
@@ -146,7 +160,7 @@ fn printHelp() void {
         \\  shell
         \\  run COMMAND [ARGS...]
         \\
-        \\sync, update and clean request sudo when needed.
+        \\sync, update and clean request sudo when needed by xbps.
         \\
     , .{});
 }
