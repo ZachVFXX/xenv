@@ -1,1 +1,1 @@
-.{ .name = "xenv", .packages = .{} }
+.{ .name = "xenv", .packages = .{"zvm"} }

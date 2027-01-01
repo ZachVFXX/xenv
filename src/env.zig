@@ -45,9 +45,12 @@ fn ensureSynced(init: std.process.Init, files: Files, mode: Mode) ![]const u8 {
         if (!root) return error.SyncRequired;
         try files.write("path", files.project);
     }
-    if (root and !std.mem.eql(u8, try files.read("name") orelse "", name)) try files.write("name", name);
+    if (!std.mem.eql(u8, try files.read("name") orelse "", name)) {
+        if (!root) return error.SyncRequired;
+        try files.write("name", name);
+    }
 
-    if (mode == .normal and try Files.exists(init.io, files.root)) {
+    if (mode == .normal and try Files.exists(init.io, files.root) and try Files.exists(init.io, files.home)) {
         if (try files.read("manifest")) |saved| {
             if (std.mem.eql(u8, saved, manifest)) return name;
         }
@@ -59,6 +62,7 @@ fn ensureSynced(init: std.process.Init, files: Files, mode: Mode) ![]const u8 {
     try files.prepInstall();
     try xbps.syncPkgs(init, files.root, packages, mode == .update);
     try files.prepMounts();
+    try files.prepHome(init);
     try files.write("manifest", manifest);
     return name;
 }

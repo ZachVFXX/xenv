@@ -6,14 +6,17 @@ allocator: std.mem.Allocator,
 project: []const u8,
 base: []const u8,
 root: []const u8,
+home: []const u8,
 
-/// Resolve the store for the invoking user, including under sudo.
+/// Keep the store and private home tied to the user who invoked sudo.
+fn userId(init: std.process.Init) !u32 {
+    if (std.os.linux.geteuid() != 0) return std.os.linux.getuid();
+    return std.fmt.parseInt(u32, init.environ_map.get("SUDO_UID") orelse return error.UseSudo, 10);
+}
+
+/// Resolve the store for the invoking user.
 pub fn storePath(init: std.process.Init) ![]const u8 {
-    const uid = if (std.os.linux.geteuid() == 0)
-        try std.fmt.parseInt(u32, init.environ_map.get("SUDO_UID") orelse return error.UseSudo, 10)
-    else
-        std.os.linux.getuid();
-    return init.arena.allocator().print("{s}/{d}", .{ storage, uid });
+    return init.arena.allocator().print("{s}/{d}", .{ storage, try userId(init) });
 }
 
 /// Derive environment paths from the current project directory.
@@ -28,6 +31,7 @@ pub fn open(init: std.process.Init) !@This() {
         .project = path,
         .base = base,
         .root = try alloc.print("{s}/root", .{base}),
+        .home = try alloc.print("{s}/home", .{base}),
     };
 }
 
@@ -75,10 +79,10 @@ pub fn clearManifest(self: @This()) !void {
     };
 }
 
-/// Delete the environment root after checking the project path and mounts.
+/// Delete the package root and private home, leaving the project intact.
 pub fn clean(self: @This()) !void {
+    if (!try exists(self.io, self.root) and !try exists(self.io, self.home)) return;
     if (std.os.linux.geteuid() != 0) return error.UseSudo;
-    if (!try exists(self.io, self.root)) return;
 
     const guard = try self.lock();
     defer guard.close(self.io);
@@ -86,9 +90,11 @@ pub fn clean(self: @This()) !void {
     const path = try self.read("path") orelse return error.ProjectMismatch;
     if (!std.mem.eql(u8, path, self.project)) return error.ProjectMismatch;
     try self.ensureUnmounted(self.root);
+    try self.ensureUnmounted(self.home);
 
     try self.clearManifest();
     try std.Io.Dir.cwd().deleteTree(self.io, self.root);
+    try std.Io.Dir.cwd().deleteTree(self.io, self.home);
 }
 
 /// Check an absolute path, propagating access errors.
@@ -145,11 +151,31 @@ pub fn prepInstall(self: @This()) !void {
     }
 }
 
-/// Create directories and placeholder files for namespace mounts.
+/// Keep the writable home outside the root managed by privileged XBPS scripts.
+pub fn prepHome(self: @This(), init: std.process.Init) !void {
+    const uid = try userId(init);
+    const gid = try std.fmt.parseInt(u32, init.environ_map.get("SUDO_GID") orelse return error.UseSudo, 10);
+    try self.write("passwd", try self.allocator.print("{s}xenv:x:{d}:{d}:xenv:/home/xenv:/bin/bash\n", .{
+        try self.read("root/etc/passwd") orelse return error.FileNotFound, uid, gid,
+    }));
+    try self.write("group", try self.allocator.print("{s}xenv:x:{d}:\n", .{
+        try self.read("root/etc/group") orelse return error.FileNotFound, gid,
+    }));
+
+    std.Io.Dir.createDirAbsolute(self.io, self.home, .fromMode(0o700)) catch |err| switch (err) {
+        error.PathAlreadyExists => {},
+        else => return err,
+    };
+    var dir = try std.Io.Dir.openDirAbsolute(self.io, self.home, .{ .iterate = true, .follow_symlinks = false });
+    defer dir.close(self.io);
+    try dir.setPermissions(self.io, .fromMode(0o700));
+    try dir.setOwner(self.io, uid, gid);
+}
+
+/// Create mount targets before the package root becomes read-only.
 pub fn prepMounts(self: @This()) !void {
-    for ([_][]const u8{ "home", "dev", "sys", "run", "proc", "tmp", "project", "etc" }) |dir|
+    for ([_][]const u8{ "home", "dev", "sys", "run", "proc", "tmp", "etc" }) |dir|
         try std.Io.Dir.cwd().createDirPath(self.io, try self.allocator.print("{s}/{s}", .{ self.root, dir }));
 
-    for ([_][]const u8{ "hosts", "resolv.conf", "localtime" }) |key|
-        try self.touch(try self.allocator.print("{s}/etc/{s}", .{ self.root, key }));
+    try self.touch(try self.pathOf("root/etc/resolv.conf"));
 }
