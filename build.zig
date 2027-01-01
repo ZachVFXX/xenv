@@ -29,7 +29,7 @@ pub fn build(b: *std.Build) void {
     const install = b.addSystemCommand(&.{ "/usr/bin/sudo", "--", "/usr/bin/install", "-Dm755" });
     install.addArtifactArg(exe);
     install.addArg("/usr/local/bin/xenv");
-    b.step("install-system", "Install xenv to /usr/local/bin/xenv with sudo").dependOn(&install.step);
+    b.step("system-install", "Install xenv to /usr/local/bin/xenv with sudo").dependOn(&install.step);
 
     const run_step = b.step("run", "Run the app");
     const run_cmd = b.addRunArtifact(exe);
